@@ -7,6 +7,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 let ffmpegPath = null;
 let ffprobePath = null;
 let queue = []; // { id, path, name, status: 'pending'|'converting'|'done'|'error', percent, error }
+let batchActive = false;
 let outputFolder = null; // null = same as source
 
 // ---- DOM refs ---------------------------------------------------------------
@@ -118,7 +119,7 @@ locateBtn.addEventListener("click", async () => {
 
 // ---- File intake -------------------------------------------------------------
 function basename(path) {
-  return path.split(/[\\/]/).pop();
+  return path.split("/").pop();
 }
 
 function addFiles(paths) {
@@ -190,22 +191,42 @@ function renderQueue() {
       error: `✗ ${item.error || "Failed"}`,
     }[item.status];
 
-    row.innerHTML = `
-      <div class="queue-item-row">
-        <span class="queue-item-name" title="${item.path}">${item.name}</span>
-        <span class="queue-item-status ${item.status === "done" ? "done" : ""} ${item.status === "error" ? "error" : ""}">${statusText}</span>
-        <button class="remove-item-btn" data-id="${item.id}">✕</button>
-      </div>
-      ${item.status === "converting" ? `<div class="progress-track"><div class="progress-fill" style="width:${item.percent}%"></div></div>` : ""}
-    `;
-    row.querySelector(".remove-item-btn").addEventListener("click", () => {
+    const content = document.createElement("div");
+    content.className = "queue-item-row";
+    const name = document.createElement("span");
+    name.className = "queue-item-name";
+    name.title = item.path;
+    name.textContent = item.name;
+    const status = document.createElement("span");
+    status.className = "queue-item-status";
+    if (item.status === "done" || item.status === "error") {
+      status.classList.add(item.status);
+    }
+    status.textContent = statusText;
+    const remove = document.createElement("button");
+    remove.className = "remove-item-btn";
+    remove.textContent = "✕";
+    remove.disabled = batchActive;
+    remove.addEventListener("click", () => {
+      if (batchActive) return;
       queue = queue.filter((q) => q.id !== item.id);
       renderQueue();
     });
+    content.append(name, status, remove);
+    row.appendChild(content);
+    if (item.status === "converting") {
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${item.percent}%`;
+      track.appendChild(fill);
+      row.appendChild(track);
+    }
     queueList.appendChild(row);
   }
 
-  convertBtn.disabled = queue.length === 0 || queue.every((q) => q.status === "done");
+  convertBtn.disabled = batchActive || queue.every((q) => q.status === "done");
 }
 
 // ---- Format / bitrate UI -------------------------------------------------------
@@ -223,11 +244,11 @@ chooseFolderBtn.addEventListener("click", async () => {
 });
 
 // ---- Conversion ---------------------------------------------------------------
-function outputPathFor(item, format) {
-  const dir = outputFolder || item.path.substring(0, item.path.lastIndexOf(item.path.includes("\\") ? "\\" : "/"));
-  const sep = item.path.includes("\\") ? "\\" : "/";
+function outputPathFor(item, format, folder) {
+  const dir = folder || item.path.substring(0, item.path.lastIndexOf("/"));
   const stem = item.name.replace(/\.[^.]+$/, "");
-  return `${dir}${sep}${stem}.${format}`;
+  const extension = format === "alac" ? "m4a" : format;
+  return `${dir}/${stem}.${extension}`;
 }
 
 listen("conversion-progress", (event) => {
@@ -250,6 +271,7 @@ listen("conversion-progress", (event) => {
 });
 
 convertBtn.addEventListener("click", async () => {
+  if (batchActive) return;
   if (!ffmpegPath || !ffprobePath) {
     alert("ffmpeg isn't available yet.");
     return;
@@ -259,41 +281,54 @@ convertBtn.addEventListener("click", async () => {
   const sampleRate = samplerateSelect.value ? parseInt(samplerateSelect.value, 10) : null;
   const channels = channelsSelect.value ? parseInt(channelsSelect.value, 10) : null;
 
-  convertBtn.disabled = true;
-  const pending = queue.filter((q) => q.status === "pending" || q.status === "error");
-
-  for (const item of pending) {
-    item.status = "converting";
-    item.percent = 0;
-    item.error = null;
-    renderQueue();
-
-    const outputPath = outputPathFor(item, format);
-    log(`Converting ${item.name} → ${format}…`);
-
-    try {
-      await invoke("convert_audio", {
-        jobId: item.id,
-        ffmpegPath,
-        ffprobePath,
-        options: {
-          input_path: item.path,
-          output_path: outputPath,
-          format,
-          bitrate_kbps: bitrate,
-          sample_rate: sampleRate,
-          channels: channels,
-        },
-      });
-    } catch (e) {
-      item.status = "error";
-      item.error = String(e);
-      log(`✗ ${item.name}: ${e}`);
-      renderQueue();
-    }
+  const jobs = queue
+    .filter((item) => item.status === "pending" || item.status === "error")
+    .map((item) => ({ item, outputPath: outputPathFor(item, format, outputFolder) }));
+  const counts = new Map();
+  for (const { outputPath } of jobs) {
+    counts.set(outputPath, (counts.get(outputPath) || 0) + 1);
   }
 
-  convertBtn.disabled = queue.every((q) => q.status === "done");
+  const tools = { ffmpegPath, ffprobePath };
+  batchActive = true;
+  renderQueue();
+  try {
+    for (const { item, outputPath } of jobs) {
+      item.status = "converting";
+      item.percent = 0;
+      item.error = null;
+      renderQueue();
+
+      try {
+        if (counts.get(outputPath) > 1) {
+          throw new Error("Multiple inputs share this output path");
+        }
+        log(`Converting ${item.name} → ${format}…`);
+        await invoke("convert_audio", {
+          jobId: item.id,
+          ...tools,
+          options: {
+            input_path: item.path,
+            output_path: outputPath,
+            format,
+            bitrate_kbps: bitrate,
+            sample_rate: sampleRate,
+            channels,
+          },
+        });
+        item.status = "done";
+        item.percent = 100;
+      } catch (error) {
+        item.status = "error";
+        item.error = String(error);
+        log(`✗ ${item.name}: ${error}`);
+      }
+      renderQueue();
+    }
+  } finally {
+    batchActive = false;
+    renderQueue();
+  }
 });
 
 // ---- Init ---------------------------------------------------------------------

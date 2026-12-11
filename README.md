@@ -8,17 +8,17 @@ using the system's `ffmpeg`/`ffprobe` to do the actual encoding.
 Single-binary Tauri app (no privileged helper needed, this doesn't touch raw disks, so 
 it never needs to escalate privileges).
 
-- **`src-tauri/src/ffmpeg.rs`** — detects `ffmpeg`/`ffprobe` on PATH and in common
+- **`src/ffmpeg.rs`** — detects `ffmpeg`/`ffprobe` on PATH and in common
   install locations (Homebrew on both Apple Silicon/Intel, MacPorts, apt/dnf/pacman/
   zypper/flatpak/snap paths on Linux). GUI apps on macOS in particular often launch
   with a minimal PATH that misses Homebrew, so we check known paths too. Also builds
   platform-specific install instructions by checking which package manager is present.
-- **`src-tauri/src/convert.rs`** — probes duration via `ffprobe`, builds the right
+- **`src/convert.rs`** — probes duration via `ffprobe`, builds the right
   `ffmpeg` codec args per target format, spawns it with `-progress pipe:1` (machine-
   readable key=value progress lines are far easier to parse reliably than scraping
   stderr), and emits a `conversion-progress` Tauri event per line so the frontend can
   drive a progress bar.
-- **`src-tauri/src/commands.rs`** — the `#[tauri::command]` surface: check status, get
+- **`src/commands.rs`** — the `#[tauri::command]` surface: check status, get
   install info, verify a manually-located ffmpeg path, probe a file, run a conversion.
 - **`src/`** — vanilla HTML/JS/CSS frontend (no framework, to keep the footprint
   small). Native OS drag-and-drop is enabled in `tauri.conf.json` so dropped files
@@ -30,6 +30,8 @@ it never needs to escalate privileges).
 Any-to-any among: MP3, AAC/M4A, FLAC, WAV, OGG Vorbis, Opus, ALAC, AIFF, WMA, AMR.
 Adding a format is a one-line addition to `codec_args_for_format()` in `convert.rs`
 plus a matching `<option>` in `index.html`.
+
+ALAC writes an `.m4a` file. The app preserves existing destinations, rejects duplicate output paths within a batch and leaves source files in place. The output filesystem must support hard links for safe publication.
 
 ## ffmpeg handling
 

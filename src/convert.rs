@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use tauri::{AppHandle, Emitter};
@@ -9,7 +11,7 @@ use tokio::process::Command;
 pub struct ConvertOptions {
     pub input_path: String,
     pub output_path: String,
-    pub format: String, // target extension, e.g. "mp3", "flac", "opus"
+    pub format: String,            // target extension, e.g. "mp3", "flac", "opus"
     pub bitrate_kbps: Option<u32>, // for lossy formats
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
@@ -31,7 +33,12 @@ fn codec_args_for_format(format: &str) -> Vec<String> {
     let f = format.to_lowercase();
     match f.as_str() {
         "mp3" => vec!["-c:a".into(), "libmp3lame".into()],
-        "aac" | "m4a" => vec!["-c:a".into(), "aac".into(), "-movflags".into(), "+faststart".into()],
+        "aac" | "m4a" => vec![
+            "-c:a".into(),
+            "aac".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+        ],
         "ogg" => vec!["-c:a".into(), "libvorbis".into()],
         "opus" => vec!["-c:a".into(), "libopus".into()],
         "flac" => vec!["-c:a".into(), "flac".into()],
@@ -39,7 +46,14 @@ fn codec_args_for_format(format: &str) -> Vec<String> {
         "aiff" | "aif" => vec!["-c:a".into(), "pcm_s16be".into()],
         "alac" => vec!["-c:a".into(), "alac".into()],
         "wma" => vec!["-c:a".into(), "wmav2".into()],
-        "amr" => vec!["-c:a".into(), "libopencore_amrnb".into(), "-ar".into(), "8000".into(), "-ac".into(), "1".into()],
+        "amr" => vec![
+            "-c:a".into(),
+            "libopencore_amrnb".into(),
+            "-ar".into(),
+            "8000".into(),
+            "-ac".into(),
+            "1".into(),
+        ],
         // Fallback: let ffmpeg pick a default encoder for the container.
         _ => vec![],
     }
@@ -78,6 +92,16 @@ struct ProgressState {
     speed: Option<String>,
 }
 
+fn publish_output(staged: &Path, destination: &Path) -> Result<(), String> {
+    if fs::metadata(staged).map_err(|e| e.to_string())?.len() == 0 {
+        return Err("FFmpeg produced an empty file".into());
+    }
+    fs::hard_link(staged, destination).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => "Output already exists".into(),
+        _ => format!("Could not publish output: {error}"),
+    })
+}
+
 pub async fn run_conversion(
     app: AppHandle,
     job_id: String,
@@ -85,16 +109,31 @@ pub async fn run_conversion(
     ffprobe_path: String,
     options: ConvertOptions,
 ) -> Result<(), String> {
+    let destination = Path::new(&options.output_path);
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return Err("Output already exists".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+    let output_name = destination.file_name().ok_or("Invalid output filename")?;
+    let destination = parent.join(output_name);
+    let staging = tempfile::Builder::new()
+        .prefix(".rusty-audio-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    let staged = staging.path().join(output_name);
     let duration = probe_duration_secs(&ffprobe_path, &options.input_path).await;
 
-    if let Some(parent) = Path::new(&options.output_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-
     let mut args: Vec<String> = vec![
-        "-y".into(),
+        "-n".into(),
+        "-nostdin".into(),
+        "-xerror".into(),
         "-i".into(),
         options.input_path.clone(),
         "-hide_banner".into(),
@@ -121,10 +160,11 @@ pub async fn run_conversion(
 
     args.push("-progress".into());
     args.push("pipe:1".into());
-    args.push(options.output_path.clone());
 
     let mut child = Command::new(&ffmpeg_path)
         .args(&args)
+        .arg(&staged)
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -143,9 +183,11 @@ pub async fn run_conversion(
 
     let mut stderr_output = String::new();
 
-    loop {
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    while stdout_open || stderr_open {
         tokio::select! {
-            line = stdout_reader.next_line() => {
+            line = stdout_reader.next_line(), if stdout_open => {
                 match line {
                     Ok(Some(line)) => {
                         if let Some((key, value)) = line.split_once('=') {
@@ -169,15 +211,14 @@ pub async fn run_conversion(
                                         Some(d) if d > 0.0 => (out_time_secs / d * 100.0).clamp(0.0, 100.0),
                                         _ => 0.0,
                                     };
-                                    let done = value.trim() == "end";
                                     let _ = app.emit(
                                         "conversion-progress",
                                         ConvertProgress {
                                             job_id: job_id.clone(),
-                                            percent: if done { 100.0 } else { percent },
+                                            percent,
                                             out_time_secs,
                                             speed: state.speed.clone(),
-                                            done,
+                                            done: false,
                                             error: None,
                                         },
                                     );
@@ -186,14 +227,20 @@ pub async fn run_conversion(
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => break,
+                    Ok(None) => stdout_open = false,
+                    Err(error) => return Err(error.to_string()),
                 }
             }
-            line = stderr_reader.next_line() => {
-                if let Ok(Some(line)) = line {
-                    stderr_output.push_str(&line);
-                    stderr_output.push('\n');
+            line = stderr_reader.next_line(), if stderr_open => {
+                match line {
+                    Ok(Some(line)) => {
+                        stderr_output.extend(line.chars().take(8192usize.saturating_sub(stderr_output.len())));
+                        if stderr_output.len() < 8192 {
+                            stderr_output.push('\n');
+                        }
+                    }
+                    Ok(None) => stderr_open = false,
+                    Err(error) => return Err(error.to_string()),
                 }
             }
         }
@@ -221,5 +268,46 @@ pub async fn run_conversion(
         return Err(err_msg);
     }
 
+    publish_output(&staged, &destination)?;
+    let _ = app.emit(
+        "conversion-progress",
+        ConvertProgress {
+            job_id,
+            percent: 100.0,
+            out_time_secs: state.out_time_ms / 1_000_000.0,
+            speed: state.speed,
+            done: true,
+            error: None,
+        },
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_preserves_an_occupied_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.m4a");
+        let output = dir.path().join("output.m4a");
+        fs::write(&staged, "new audio").unwrap();
+        fs::write(&output, "old audio").unwrap();
+        assert!(publish_output(&staged, &output).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"old audio");
+        fs::remove_file(&output).unwrap();
+        publish_output(&staged, &output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"new audio");
+    }
+
+    #[test]
+    fn empty_stage_is_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.m4a");
+        let output = dir.path().join("output.m4a");
+        fs::File::create(&staged).unwrap();
+        assert!(publish_output(&staged, &output).is_err());
+        assert!(!output.exists());
+    }
 }
